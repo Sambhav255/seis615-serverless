@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Packaging / deployment artifacts
+build/
+*.zip
+function.zip
+
+# Local evidence — keep out of the public submission
+evidence/
+rollback/
+**/screenshots/
+**/live/
+**/verify/
+
+# Credentials / secrets — never commit
+*.pem
+*.key
+.aws/
+credentials
+*token*
+*.password
+*.secret
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SEIS 615 Café — Serverless</title>
+<style>
+  :root { --ink:#20232a; --muted:#6b7280; --line:#e5e7eb; --accent:#7c3f00; --bg:#faf7f2; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header { padding:20px 24px; border-bottom:1px solid var(--line); background:#fff; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+  .wrap { max-width:960px; margin:0 auto; padding:24px; }
+  .cfg { display:flex; gap:8px; align-items:center; margin-bottom:20px; }
+  .cfg input { flex:1; padding:8px 10px; border:1px solid var(--line); border-radius:8px; font:inherit; }
+  button { font:inherit; padding:8px 14px; border:1px solid var(--accent); background:var(--accent);
+           color:#fff; border-radius:8px; cursor:pointer; }
+  button.secondary { background:#fff; color:var(--accent); }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:24px 0 12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:14px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .card .name { font-weight:600; }
+  .card .desc { color:var(--muted); font-size:13px; min-height:38px; }
+  .card .row { display:flex; justify-content:space-between; align-items:center; margin-top:8px; }
+  .card .price { font-weight:600; }
+  .qty { width:56px; padding:4px 6px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  .cart { background:#fff; border:1px solid var(--line); border-radius:12px; padding:16px; margin-top:12px; }
+  .cart .total { font-size:18px; font-weight:700; }
+  pre { background:#111827; color:#e5e7eb; padding:12px; border-radius:8px; overflow:auto; font-size:13px; }
+  .err { color:#b91c1c; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SEIS 615 Café — Serverless</h1>
+  <p>Customer → API Gateway → Lambda → DynamoDB</p>
+</header>
+<div class="wrap">
+  <div class="cfg">
+    <input id="api" value="" placeholder="API invoke URL, e.g. https://abc123.execute-api.us-east-2.amazonaws.com" />
+    <button id="load">Load menu</button>
+  </div>
+
+  <h2>Menu</h2>
+  <div id="menu" class="grid"></div>
+
+  <h2>Your order</h2>
+  <div class="cart">
+    <div id="lines">No items selected.</div>
+    <div class="row" style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;">
+      <span class="total" id="total">$0.00</span>
+      <button id="place" class="secondary">Place order</button>
+    </div>
+  </div>
+
+  <h2>Result</h2>
+  <pre id="result">—</pre>
+
+  <div class="row" style="display:flex;justify-content:space-between;align-items:center;">
+    <h2 style="margin-bottom:0;">Order history</h2>
+    <button id="refresh" class="secondary" style="padding:4px 10px;">Refresh</button>
+  </div>
+  <div id="history">No orders loaded yet.</div>
+  <pre id="orderDetail" style="display:none;"></pre>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let MENU = [];
+const api = () => $("api").value.replace(/\/+$/, "");
+
+function money(n) { return "$" + Number(n).toFixed(2); }
+
+async function loadMenu() {
+  $("result").textContent = "Loading…";
+  try {
+    const res = await fetch(api() + "/products");
+    MENU = await res.json();
+    renderMenu();
+    $("result").textContent = "Loaded " + MENU.length + " products.";
+    loadHistory();
+  } catch (e) {
+    $("result").innerHTML = '<span class="err">Failed to load menu: ' + e + '</span>';
+  }
+}
+
+function renderMenu() {
+  $("menu").innerHTML = MENU.map(p => `
+    <div class="card">
+      <div class="name">${p.product_name}</div>
+      <div class="desc">${p.description}</div>
+      <div class="row">
+        <span class="price">${money(p.price)}</span>
+        <input class="qty" type="number" min="0" value="0" data-id="${p.id}" />
+      </div>
+    </div>`).join("");
+  document.querySelectorAll(".qty").forEach(q => q.addEventListener("input", renderCart));
+  renderCart();
+}
+
+function selected() {
+  const out = [];
+  document.querySelectorAll(".qty").forEach(q => {
+    const qty = parseInt(q.value || "0", 10);
+    if (qty > 0) out.push({ productId: parseInt(q.dataset.id, 10), quantity: qty });
+  });
+  return out;
+}
+
+function renderCart() {
+  const sel = selected();
+  if (!sel.length) { $("lines").textContent = "No items selected."; $("total").textContent = "$0.00"; return; }
+  let total = 0;
+  $("lines").innerHTML = sel.map(s => {
+    const p = MENU.find(m => m.id === s.productId);
+    const amt = p.price * s.quantity; total += amt;
+    return `<div class="row" style="display:flex;justify-content:space-between;">
+      <span>${s.quantity} × ${p.product_name}</span><span>${money(amt)}</span></div>`;
+  }).join("");
+  $("total").textContent = money(total); // preview only; server computes authoritative amount
+}
+
+async function placeOrder() {
+  const items = selected();
+  if (!items.length) { $("result").textContent = "Select at least one item first."; return; }
+  $("result").textContent = "Placing order…";
+  try {
+    const res = await fetch(api() + "/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items })
+    });
+    const body = await res.json();
+    $("result").textContent = "HTTP " + res.status + "\n" + JSON.stringify(body, null, 2);
+    if (res.status === 201) loadHistory();  // show the new order in history
+  } catch (e) {
+    $("result").innerHTML = '<span class="err">Order failed: ' + e + '</span>';
+  }
+}
+
+async function loadHistory() {
+  $("history").textContent = "Loading history…";
+  try {
+    const res = await fetch(api() + "/orders");
+    const orders = await res.json();
+    if (!Array.isArray(orders) || !orders.length) {
+      $("history").textContent = "No orders yet.";
+      return;
+    }
+    $("history").innerHTML = orders.map(o => `
+      <div class="row" style="display:flex;justify-content:space-between;align-items:center;
+           border-bottom:1px solid var(--line);padding:6px 0;">
+        <span><code>${o.orderId}</code> &middot; ${new Date(o.orderDateTime).toLocaleString()}</span>
+        <span>${money(o.amount)}
+          <button class="secondary view" data-id="${o.orderId}"
+                  style="padding:2px 8px;margin-left:8px;">View</button></span>
+      </div>`).join("");
+    document.querySelectorAll(".view").forEach(b =>
+      b.addEventListener("click", () => viewOrder(b.dataset.id)));
+  } catch (e) {
+    $("history").innerHTML = '<span class="err">Failed to load history: ' + e + '</span>';
+  }
+}
+
+async function viewOrder(id) {
+  const pre = $("orderDetail");
+  pre.style.display = "block";
+  pre.textContent = "Loading order " + id + "…";
+  try {
+    const res = await fetch(api() + "/orders/" + id);
+    const body = await res.json();
+    pre.textContent = "HTTP " + res.status + "\n" + JSON.stringify(body, null, 2);
+  } catch (e) {
+    pre.textContent = "Failed to load order: " + e;
+  }
+}
+
+$("load").addEventListener("click", loadMenu);
+$("place").addEventListener("click", placeOrder);
+$("refresh").addEventListener("click", loadHistory);
+
+// Auto-load the menu on open if the API URL is prefilled.
+if ($("api").value.trim()) loadMenu();
+
+// Optional demo driver for screenshots: ?demo=4:1,7:2 selects quantities and
+// places one order, then shows it in history. Used only for evidence capture.
+async function runDemo(spec) {
+  await loadMenu();
+  await new Promise(r => setTimeout(r, 600));
+  spec.split(",").forEach(pair => {
+    const [pid, qty] = pair.split(":");
+    const input = document.querySelector('.qty[data-id="' + pid + '"]');
+    if (input) { input.value = qty; input.dispatchEvent(new Event("input")); }
+  });
+  await placeOrder();
+  await new Promise(r => setTimeout(r, 800));
+  await loadHistory();
+}
+const demoSpec = new URLSearchParams(location.search).get("demo");
+if (demoSpec) runDemo(demoSpec);
+</script>
+</body>
+</html>
